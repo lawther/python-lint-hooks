@@ -46,3 +46,5 @@ testpaths = ["tests"]
 # A fleet requirement, enforced by .fleet/lint/check_lint_config.py.
 extend-exclude = ["tests", ".fleet"]
 
+[tool.uv]
+prerelease = "explicit"
