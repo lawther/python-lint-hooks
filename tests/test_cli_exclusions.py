@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
@@ -7,7 +9,7 @@ import pytest
 from tests.conftest import run_lint
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from collections.abc import Iterator
 
 
 @pytest.fixture
@@ -93,6 +95,34 @@ def test_force_exclude(temp_repo: Path) -> None:
     # With --force-exclude, it should be skipped
     result_forced = run_lint(temp_repo, excluded_file, "--force-exclude")
     assert "ignored/trash.py" not in result_forced.stdout
+
+
+def test_excluded_directories_are_never_walked(temp_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression test for mlp-dlw: collection used rglob over everything and filtered each
+    # file afterwards, so an excluded directory holding agent worktrees with their own
+    # virtual environments (500,000+ files) took over a minute to walk for nothing.
+    # Pruning must stop the walk from even listing an excluded directory, so the test
+    # records every directory os.scandir opens rather than only checking the output,
+    # which was already correct before the fix.
+    (temp_repo / "venv" / "lib").mkdir(parents=True)
+    (temp_repo / "venv" / "lib" / "site.py").write_text("x = 1\n")
+    (temp_repo / ".claude" / "worktrees" / "agent").mkdir(parents=True)
+    (temp_repo / ".claude" / "worktrees" / "agent" / "copy.py").write_text("x = 1\n")
+    (temp_repo / "ignored" / "deeper").mkdir()
+
+    scanned: list[str] = []
+    real_scandir = os.scandir
+
+    def recording_scandir(path: str) -> Iterator[os.DirEntry[str]]:
+        scanned.append(Path(path).relative_to(temp_repo).as_posix())
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", recording_scandir)
+    result = run_lint(temp_repo, ".", "--extend-exclude", ".claude")
+
+    assert "src/main.py" in result.stdout
+    # venv is excluded by default, ignored/ by .gitignore and .claude by --extend-exclude.
+    assert sorted(scanned) == [".", "src"]
 
 
 def test_lint_outside_cwd_uses_target_repo_root_and_gitignore(tmp_path: Path) -> None:

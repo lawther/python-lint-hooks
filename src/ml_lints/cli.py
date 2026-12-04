@@ -266,14 +266,28 @@ def _collect_matching_files(
 ) -> list[Path]:
     if path.is_file() and path.suffix == ".py":
         return [path]
-    if path.is_dir():
-        files: list[Path] = []
-        for py_file in sorted(path.rglob("*.py")):
+    if not path.is_dir():
+        return []
+    files: list[Path] = []
+    for dir_path, dir_names, file_names in path.walk():
+        # Pruning here, rather than filtering each file afterwards, keeps an excluded
+        # directory (a virtual environment, an agent worktree) from being walked at all.
+        # As in git, a '!' pattern cannot re-include a file beneath an excluded directory.
+        dir_names[:] = [name for name in dir_names if not _is_excluded_dir(dir_path / name, specs, root)]
+        for name in file_names:
+            py_file = dir_path / name
+            if py_file.suffix != ".py":
+                continue
             py_file_abs = py_file.resolve()
             if not _is_excluded(py_file_abs, specs.spec, specs.gitignore_spec, root):
                 files.append(py_file_abs)
-        return files
-    return []
+    return sorted(files)
+
+
+def _is_excluded_dir(dir_path: Path, specs: _EffectiveSpecs, root: Path) -> bool:
+    # The walk does not follow symlinks, so dir_path stays beneath the resolved root.
+    dir_str = f"{dir_path.relative_to(root).as_posix()}/"
+    return specs.spec.match_file(dir_str) or specs.gitignore_spec.match_file(dir_str)
 
 
 class _ProjectConfig(NamedTuple):
