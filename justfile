@@ -74,10 +74,6 @@ setup-dev:
 # Run all pre-commit checks (lint + test), auto-stage mechanical fixes
 precommit: precommit-fleet
     #!/usr/bin/env bash
-    if [[ "$(git config core.hooksPath 2>/dev/null)" != ".fleet/git_hooks" ]]; then
-        echo "Git hooks not configured — installing now..."
-        just setup-git-hooks
-    fi
     echo "Running pre-commit checks..."
     tmpfile=$(mktemp)
     staged_list=$(mktemp)
