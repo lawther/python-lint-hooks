@@ -120,7 +120,6 @@ wheels = [
 
 [[package]]
 name = "ml-lints"
-version = "0.15.0"
 source = { editable = "." }
 dependencies = [
     { name = "pathspec" },
