@@ -356,7 +356,7 @@ def test_circular_reexport_terminates(tmp_path: Path) -> None:
 
 def test_designated_converter_not_flagged(tmp_path: Path) -> None:
     # A function whose signature *is* the conversion is the sanctioned way to keep two
-    # NewTypes distinct while still crossing between them. Flagging it would make `# noqa`
+    # NewTypes distinct while still crossing between them. Flagging it would make a noqa
     # the only way to express a deliberate, documented conversion.
     files = {
         "pkg/app.py": textwrap.dedent("""\

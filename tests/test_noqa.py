@@ -54,7 +54,7 @@ def test_has_noqa_ignores_directive_inside_string_literal() -> None:
 
 
 def test_has_noqa_finds_real_comment_after_string_mentioning_noqa() -> None:
-    # A raw-line search would partition on the first '# noqa' (inside the string) and
+    # A raw-line search would partition on the first noqa marker (inside the string) and
     # parse the wrong tail. Only the comment token counts.
     assert has_noqa(_comments('x = "# noqa: ML200"  # noqa: ML100'), [1], "ML100")
 
@@ -67,7 +67,7 @@ def test_has_noqa_honours_directive_after_another_in_same_comment() -> None:
 
 
 def test_has_noqa_requires_space_after_hash() -> None:
-    # `#noqa:` has never been honoured; token-awareness does not change that.
+    # A marker with no space after the hash has never been honoured; token-awareness does not change that.
     assert not has_noqa(_comments("x = {}  #noqa: ML100"), [1], "ML100")
 
 
@@ -147,7 +147,7 @@ def test_file_noqa_only_suppresses_named_code(tmp_path: Path) -> None:
 
 def test_line_noqa_inside_string_does_not_suppress(tmp_path: Path) -> None:
     # The triple-quoted string opens on the violating line and runs to its end, so a
-    # raw-line search sees exactly `# noqa: ML100` there — a well-formed directive that is
+    # raw-line search sees exactly a noqa for ML100 there — a well-formed directive that is
     # nonetheless string content.
     code = 'def make() -> dict: return {"k": """# noqa: ML100\n"""}\n'
     violations = check(code, tmp_path)
