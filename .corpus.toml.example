@@ -16,7 +16,8 @@
 # Virtualenvs are swept by default: most third-party code on a machine lives in
 # site-packages, and it is the code least like your own, which makes it the
 # best false-positive detector. Set include-venvs = false to sweep only the
-# projects' own source.
+# projects' own source, which is the files git tracks; --no-third-party does the
+# same for a single sweep.
 
 include-venvs = true
 

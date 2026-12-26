@@ -8,7 +8,7 @@ the justfile recipes `corpus-lint` and `corpus-diff` are its only entry points.
 The ml-lints CLI cannot do this job. It excludes `.venv` by default, which is where
 most of the corpus lives, and it aborts on the first file that is not valid UTF-8.
 This script drives `ml_lints.runner.check_file` directly instead, swallowing the
-per-file failures that a sweep of 150,000 unvetted files inevitably hits.
+per-file failures that a sweep of 40,000 unvetted files inevitably hits.
 
 It is a developer tool, not a gate: it depends on checkouts outside this repo, so
 nothing in `just precommit` or CI calls it.
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import itertools
 import multiprocessing
 import os
@@ -35,11 +36,13 @@ from typing import TYPE_CHECKING, NamedTuple, NewType
 from pydantic import BaseModel, ConfigDict, Field
 
 from ml_lints.analyzers.newtype_index import NewTypeIndex
+from ml_lints.rules import all_rules
+from ml_lints.rules._newtype_cast_base import NewTypeCastRuleBase
 from ml_lints.runner import check_file
 from ml_lints.violation import RuleCode, Violation
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / ".corpus.toml"
@@ -58,6 +61,10 @@ batches out costs little beside checking them."""
 
 _VENV_DIR_NAMES = frozenset({".venv", "venv", ".tox", ".nox"})
 _NOISE_DIR_NAMES = frozenset({".git", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache"})
+
+_GIT_ENTRY = ".git"
+
+ContentDigest = NewType("ContentDigest", bytes)
 
 RuleCodeStr = NewType("RuleCodeStr", str)
 """A rule code as plain text. Deliberately not `RuleCode`: the diff's baseline half
@@ -127,12 +134,20 @@ class SweepResult:
     """Everything one pass over the corpus produced."""
 
     findings: tuple[Finding, ...]
-    files_checked: int
+    own_files: int
+    third_party_files: int
+    """Third-party files with distinct content."""
+    repeated_files: int
+    """Copies of those files, which only the project-wide rules check."""
     files_skipped: tuple[SkipReason, ...]
     roots_swept: tuple[str, ...]
     roots_missing: tuple[str, ...]
     codes_requested: tuple[RuleCodeStr, ...]
     codes_unknown: tuple[RuleCodeStr, ...]
+
+    @property
+    def files_checked(self) -> int:
+        return self.own_files + self.third_party_files
 
 
 class RuleTally(NamedTuple):
@@ -196,27 +211,91 @@ def resolve_roots(config: _CorpusConfig) -> RootResolution:
 # ----------------------------------------------------------------------------
 
 
-def collect_files(root: CorpusRoot, *, include_venvs: bool, already_seen: set[Path]) -> list[Path]:
-    """Return the Python files under root, in a stable order, each resolved once.
+@dataclass(frozen=True)
+class RootFiles:
+    """The Python files one root contributes to the sweep."""
 
-    Resolving and deduping globally is not tidiness: a project root contains its own
-    virtualenv, and site-packages routinely symlinks or vendors code that another
-    root also holds. Without this, the same file is counted — and reported — twice.
+    own: list[Path]
+    """The project's source: what git tracks."""
+
+    third_party: list[Path]
+    """Files in the project's venvs whose content no earlier file in the sweep had."""
+
+    repeated: list[Path]
+    """Files in the project's venvs whose content has already been collected."""
+
+    def every_file(self) -> list[Path]:
+        return [*self.own, *self.third_party, *self.repeated]
+
+
+class FileCollector:
+    """Finds each root's files, remembering what earlier roots contributed."""
+
+    def __init__(self, *, third_party: bool) -> None:
+        self._include_third_party = third_party
+        self._seen_paths: set[Path] = set()
+        self._seen_contents: set[ContentDigest] = set()
+
+    def collect(self, root: CorpusRoot) -> RootFiles:
+        """Return the root's files in a stable order, each path resolved and listed once.
+
+        Resolving matters: site-packages routinely symlinks code that another root also
+        holds, and without it the same file is checked, and reported, twice.
+        """
+        own = list(self._unseen(_tracked_files(root)))
+        third_party: list[Path] = []
+        repeated: list[Path] = []
+        if self._include_third_party:
+            for path in self._unseen(_venv_files(root)):
+                digest = _content_digest(path)
+                (repeated if digest in self._seen_contents else third_party).append(path)
+                self._seen_contents.add(digest)
+        return RootFiles(own, third_party, repeated)
+
+    def _unseen(self, paths: Iterable[Path]) -> Iterator[Path]:
+        for path in paths:
+            resolved = path.resolve()
+            if resolved not in self._seen_paths and resolved.is_file():
+                self._seen_paths.add(resolved)
+                yield resolved
+
+
+def _tracked_files(root: CorpusRoot) -> list[Path]:
+    listing = subprocess.run(
+        ["git", "ls-files", "-z", "--", "*.py"], cwd=root.path, capture_output=True, text=True, check=False
+    )
+    if listing.returncode != 0:
+        print(f"error: cannot list the source of corpus root {root.name}: {listing.stderr.strip()}", file=sys.stderr)
+        sys.exit(ExitCode.MISCONFIGURED.value)
+    return [root.path / name for name in sorted(listing.stdout.split("\0")) if name]
+
+
+def _venv_files(root: CorpusRoot) -> Iterator[Path]:
+    """Yield the Python files in the root's venvs, but not in those of its worktrees.
+
+    A linked worktree is another copy of the project, usually with another copy of its
+    venv. Its `.git` is a file rather than a directory, and so is a submodule's.
     """
-    files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root.path):
-        dirnames[:] = sorted(
-            name for name in dirnames if name not in _NOISE_DIR_NAMES and (include_venvs or name not in _VENV_DIR_NAMES)
-        )
+        directory = Path(dirpath)
+        if directory != root.path and _GIT_ENTRY in filenames:
+            dirnames.clear()
+            continue
+        dirnames[:] = sorted(name for name in dirnames if name not in _NOISE_DIR_NAMES)
+        if _VENV_DIR_NAMES.isdisjoint(directory.relative_to(root.path).parts):
+            continue
         for filename in sorted(filenames):
-            if not filename.endswith(".py"):
-                continue
-            resolved = Path(dirpath, filename).resolve()
-            if resolved in already_seen:
-                continue
-            already_seen.add(resolved)
-            files.append(resolved)
-    return files
+            if filename.endswith(".py"):
+                yield directory / filename
+
+
+def _content_digest(path: Path) -> ContentDigest:
+    """Identify a file by content, not by package version.
+
+    Files installed under one version can still differ between venvs, and a file that a
+    release did not touch is the same under several.
+    """
+    return ContentDigest(hashlib.sha256(path.read_bytes()).digest())
 
 
 # ----------------------------------------------------------------------------
@@ -285,7 +364,7 @@ def _build_index(files: Sequence[Path], jobs: int) -> NewTypeIndex:
 class _CheckSettings:
     """What checking any file of one root needs, beyond the file itself."""
 
-    enabled: frozenset[RuleCode] | None
+    enabled: frozenset[RuleCode]
     index: NewTypeIndex
 
 
@@ -327,6 +406,15 @@ def _check_files(files: Sequence[Path], settings: _CheckSettings, jobs: int) -> 
         return list(pool.map(_check_batch_in_worker, _batches(files)))
 
 
+def _project_wide_codes() -> frozenset[RuleCode]:
+    """The rules whose findings depend on the project around a file, not just the file.
+
+    They read the NewType index, so the same content can give different findings in
+    different roots and has to be checked in each.
+    """
+    return frozenset(rule.code for rule in all_rules() if issubclass(rule, NewTypeCastRuleBase))
+
+
 def _known_codes() -> dict[RuleCodeStr, RuleCode]:
     return {RuleCodeStr(code.value): code for code in RuleCode}
 
@@ -345,7 +433,7 @@ def sweep(
     roots: RootResolution,
     requested: Iterable[RuleCodeStr],
     *,
-    include_venvs: bool,
+    third_party: bool,
     quiet: bool,
     jobs: int,
 ) -> SweepResult:
@@ -359,32 +447,44 @@ def sweep(
 
     # An empty request means every rule; a request naming only codes this copy of
     # ml_lints has never heard of means none, and must not silently widen to all.
-    enabled = frozenset(selected) if requested_codes else None
+    enabled = frozenset(selected) if requested_codes else frozenset(RuleCode)
+    project_wide = enabled & _project_wide_codes()
     nothing_to_run = bool(requested_codes) and not selected
 
     findings: list[Finding] = []
     skipped: list[SkipReason] = []
-    checked = 0
-    seen: set[Path] = set()
+    own = distinct_third_party = repeated = 0
+    collector = FileCollector(third_party=third_party)
     swept: list[str] = []
 
     for root in roots.present:
-        files = collect_files(root, include_venvs=include_venvs, already_seen=seen)
+        files = collector.collect(root)
         swept.append(root.name)
+        own += len(files.own)
+        distinct_third_party += len(files.third_party)
+        repeated += len(files.repeated)
         if nothing_to_run:
-            checked += len(files)
             continue
         if not quiet:
-            print(f"  {root.name}: {len(files)} files", file=sys.stderr, flush=True)
-        settings = _CheckSettings(enabled, _build_index(files, jobs))
-        checked += len(files)
-        for batch in _check_files(files, settings, jobs):
+            print(
+                f"  {root.name}: {len(files.own)} own files, {len(files.third_party)} new third-party",
+                file=sys.stderr,
+                flush=True,
+            )
+        # Indexing parses every file, so it is worth skipping when nothing will read it.
+        index = _build_index(files.every_file(), jobs) if project_wide else NewTypeIndex()
+        batches = _check_files([*files.own, *files.third_party], _CheckSettings(enabled, index), jobs)
+        if project_wide:
+            batches += _check_files(files.repeated, _CheckSettings(project_wide, index), jobs)
+        for batch in batches:
             findings.extend(batch.findings)
             skipped.extend(batch.skipped)
 
     return SweepResult(
         findings=tuple(findings),
-        files_checked=checked,
+        own_files=own,
+        third_party_files=distinct_third_party,
+        repeated_files=repeated,
         files_skipped=tuple(skipped),
         roots_swept=tuple(swept),
         roots_missing=tuple(roots.missing),
@@ -453,6 +553,15 @@ def _print_preamble(result: SweepResult) -> None:
         print(f"note: unknown rule codes ignored: {', '.join(result.codes_unknown)}", file=sys.stderr)
 
 
+def _print_file_breakdown(result: SweepResult) -> None:
+    print(
+        f"  {result.own_files} are the projects' own source; {result.third_party_files} are distinct third-party files."
+    )
+    if result.repeated_files:
+        codes = ", ".join(sorted(code.value for code in _project_wide_codes()))
+        print(f"  {result.repeated_files} more repeat those, and are only checked by the project-wide rules ({codes}).")
+
+
 def _print_skips(result: SweepResult) -> None:
     if not result.files_skipped:
         return
@@ -480,6 +589,7 @@ def report_scan(result: SweepResult) -> None:
     tallies = tally(result)
 
     print(f"\nSwept {result.files_checked} files across {len(result.roots_swept)} roots.")
+    _print_file_breakdown(result)
     _print_skips(result)
 
     if not result.findings:
@@ -567,6 +677,7 @@ def _run_baseline_sweep(args: argparse.Namespace) -> SweepResult:
                     "--quiet",
                     "--jobs",
                     str(args.jobs),
+                    *([] if args.third_party else ["--no-third-party"]),
                     *args.codes,
                 ],
                 cwd=REPO_ROOT,
@@ -593,7 +704,9 @@ class _BaselinePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     findings: list[Finding]
-    files_checked: int
+    own_files: int
+    third_party_files: int
+    repeated_files: int
     files_skipped: list[SkipReason]
     roots_swept: list[str]
     roots_missing: list[str]
@@ -604,7 +717,9 @@ class _BaselinePayload(BaseModel):
     def of(cls, result: SweepResult) -> _BaselinePayload:
         return cls(
             findings=list(result.findings),
-            files_checked=result.files_checked,
+            own_files=result.own_files,
+            third_party_files=result.third_party_files,
+            repeated_files=result.repeated_files,
             files_skipped=list(result.files_skipped),
             roots_swept=list(result.roots_swept),
             roots_missing=list(result.roots_missing),
@@ -615,7 +730,9 @@ class _BaselinePayload(BaseModel):
     def to_result(self) -> SweepResult:
         return SweepResult(
             findings=tuple(self.findings),
-            files_checked=self.files_checked,
+            own_files=self.own_files,
+            third_party_files=self.third_party_files,
+            repeated_files=self.repeated_files,
             files_skipped=tuple(self.files_skipped),
             roots_swept=tuple(self.roots_swept),
             roots_missing=tuple(self.roots_missing),
@@ -656,6 +773,7 @@ def report_diff(before: SweepResult, after: SweepResult) -> None:
         f"\nSwept {after.files_checked} files twice: HEAD ({len(before.findings)} findings) "
         f"vs working tree ({len(after.findings)} findings)."
     )
+    _print_file_breakdown(after)
     if not appeared and not disappeared and not reworded:
         print("\nNo change. Your working tree finds exactly what HEAD finds.")
         return
@@ -706,6 +824,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Suppress per-root progress on stderr.",
     )
     parser.add_argument(
+        "--no-third-party",
+        dest="third_party",
+        action="store_false",
+        help="Sweep only the projects' own source, leaving out their virtualenvs.",
+    )
+    parser.add_argument(
         "--jobs",
         type=_job_count,
         default=os.process_cpu_count() or 1,
@@ -726,7 +850,8 @@ def _sweep_from_config(args: argparse.Namespace) -> SweepResult:
         )
         sys.exit(ExitCode.CORPUS_MISSING.value)
     codes = tuple(RuleCodeStr(code.upper()) for code in args.codes)
-    return sweep(roots, codes, include_venvs=config.include_venvs, quiet=args.quiet, jobs=args.jobs)
+    third_party = config.include_venvs and args.third_party
+    return sweep(roots, codes, third_party=third_party, quiet=args.quiet, jobs=args.jobs)
 
 
 def main(argv: list[str] | None = None) -> None:

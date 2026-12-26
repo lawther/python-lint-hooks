@@ -255,14 +255,22 @@ Before shipping a new rule, or widening an existing one, sweep it across a corpu
 Python checkouts outside this repo:
 
 ```sh
-just corpus-lint ML701     # one rule
-just corpus-lint           # every rule
+just corpus-lint ML701                    # one rule
+just corpus-lint                          # every rule
+just corpus-lint --no-third-party ML701   # one rule, over the projects' own source only
 ```
 
-Over a corpus of ~60,000 files, naming one rule takes about three minutes and sweeping
-every rule takes about seven. The difference is the other twenty rules walking each tree;
-neither is expensive enough to plan around. Name the rule you are working on when you have
-one, because a report of one rule's findings is the one you can actually read through.
+The corpus is each project's own source, meaning the files git tracks, plus the packages in
+its virtualenv. Third-party code is swept by default because it is the code least like your
+own, which makes it the harshest and most useful false-positive detector. Leave it out with
+`--no-third-party` when the question is how noisy a rule is on your own projects: the hit
+rate over everything mostly describes other people's code.
+
+Over about 2,000 own files and 42,000 third-party ones, with 8 workers, one rule takes about
+half a minute and every rule about two minutes. ML108 and ML109 take over a minute, because
+they need an index of every project. Own source alone takes a few seconds. Name the rule you
+are working on when you have one, because a report of one rule's findings is the one you can
+actually read through.
 
 This prints a per-rule hit count and rate, a spread of sampled findings with their
 source lines, and writes the complete set to `.corpus-out/latest.txt`. Read the samples
@@ -293,9 +301,13 @@ Then edit the roots. Each root is one project, indexed independently — do not 
 root at a directory that merely contains several checkouts, or cross-module NewType
 resolution (ML108, ML109) will resolve across projects that never import each other.
 
-Virtualenvs are swept by default. That is deliberate: `site-packages` is the code least
-like your own, which makes it the harshest and most useful false-positive detector. Set
-`include-venvs = false` to sweep only first-party source.
+A root must be a git checkout. Linked worktrees inside it are never swept: they are copies
+of the project, and a second copy of every module makes imports ambiguous, which silences
+ML108 and ML109. A third-party file that several virtualenvs share is checked once, except by
+those two rules, whose findings depend on the project around the file.
+
+Set `include-venvs = false` to leave third-party code out of every sweep, as
+`--no-third-party` does for one.
 
 Neither recipe is a gate. They depend on checkouts outside this repo, so `just precommit`
 and CI do not call them, and neither fails on findings — findings are the point.

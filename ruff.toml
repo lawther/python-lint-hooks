@@ -12,5 +12,6 @@ ignore-names = ["enter_*", "leave_*"]
 "tests/**/*.py" = ["S101", "S105", "S106", "PLC0415", "PLR2004", "PGH003"]
 "tests/**" = ["RUF003"]
 "src/**" = ["S603", "S607"]
+"tests/test_corpus_lint.py" = ["S603", "S607"] # builds real git checkouts, as scripts/** may
 "src/ml_lints/cli.py" = ["T201"]
 "**/_template.py" = ["ERA001", "TD002", "TD003", "FIX002"]

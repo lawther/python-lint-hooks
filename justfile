@@ -155,6 +155,7 @@ _check-lock:
     uv lock --check
 
 # Usage: just corpus-lint (every rule) or just corpus-lint ML701 (one rule).
+# Add --no-third-party to sweep only the projects' own source, not their venvs.
 # Add --jobs 1 to run in a single process, for debugging or profiling.
 # Needs .corpus.toml — see .corpus.toml.example. Developer tool, not a gate.
 # Sweep rules across the external corpus looking for false positives
