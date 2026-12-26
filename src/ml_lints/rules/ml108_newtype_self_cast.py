@@ -24,8 +24,9 @@ class ML108(NewTypeCastRuleBase):
 
     The rule only fires when the argument's static type can be determined
     from local annotations, function parameters, attribute access into a
-    known project class, a project function's return annotation, or the
-    element type of an iterable in a `for` loop or comprehension. Literal
+    known project class, a project function's return annotation, the
+    element type of an iterable in a `for` loop or comprehension, or the
+    values assigned to a variable, when all of them have the same type. Literal
     arguments (`T("abc")`) and explicit widening (`T(str(x))`) are never
     flagged, and when the argument's type can't be resolved the rule stays
     silent.

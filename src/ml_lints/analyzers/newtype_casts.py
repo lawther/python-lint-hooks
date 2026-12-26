@@ -8,14 +8,10 @@ alone and the consuming rule emits no violation.
 A cast is also exempt when it *is* a function's declared conversion —
 `def f(x: U) -> T: return T(x)`. See `_is_designated_converter_return`.
 
-Internally, the analyzer keeps a stack of scopes (one per function or
-comprehension layer). Each scope maps a local name to a `ResolvedType`
-that records what the name statically refers to: a NewType identity, a
-project class identity, an iterable whose elements are one of those, or
-nothing recognised. Resolution happens eagerly when a name is bound — at
-that moment we know which module's namespace the annotation belongs to.
-Looking the name up later is then a simple scope walk with no further
-namespace bookkeeping.
+A name's type is the one type that every binding of it in its scope agrees on. A value read
+from a name came from one of those bindings, so agreement is enough and neither statement
+order nor branches need modelling. When a binding cannot be resolved, or two disagree, the
+type is unknown -- and the name still hides any outer variable it shares a name with.
 """
 
 from __future__ import annotations
@@ -24,11 +20,26 @@ import ast
 import itertools
 from dataclasses import dataclass
 from enum import Enum, auto
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from ml_lints.analyzers.newtype_index import BuiltinBase
+from ml_lints.analyzers.scopes import (
+    Assigned,
+    Binding,
+    Declared,
+    DeclaredVarArgs,
+    ElementOf,
+    Opaque,
+    Scope,
+    ScopeKind,
+    VariableName,
+    build_scope_tree,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
+
     from ml_lints.analyzers.newtype_index import NewTypeId, NewTypeIndex, ResolvedSymbol
 
 
@@ -71,20 +82,6 @@ def _extract_homogeneous_tuple_element(slice_expr: ast.expr) -> ast.expr | None:
     if isinstance(second, ast.Constant) and second.value is Ellipsis:
         return slice_expr.elts[0]
     return None
-
-
-@dataclass(frozen=True)
-class _FunctionFrame:
-    """What the analyzer remembers about the function it is currently inside.
-
-    Used to recognise a designated converter: a function whose signature declares
-    the very conversion its body performs.
-    """
-
-    return_annotation: ast.expr | None
-    param_names: frozenset[str]
-    return_call_ids: frozenset[int]
-    """`id()` of every Call that is a direct `return <call>` value of this function."""
 
 
 def _direct_return_call_ids(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[int]:
@@ -152,101 +149,25 @@ class ResolvedType:
 _EMPTY = ResolvedType()
 
 
-class _BlockKind(Enum):
-    """What kind of block a scope layer belongs to, for `record_ann_assign` to consult."""
-
-    CLASS = auto()
-    FUNCTION = auto()
+def _agreed(types: Iterable[ResolvedType]) -> ResolvedType:
+    """The type all of `types` share, or the unresolved type if they differ."""
+    distinct = set(types)
+    return distinct.pop() if len(distinct) == 1 else _EMPTY
 
 
 class NewTypeCastAnalyzer:
     """Scope-aware classifier for NewType cast calls within a single file."""
 
-    def __init__(self, module_path: str, index: NewTypeIndex) -> None:
+    def __init__(self, module_path: str, index: NewTypeIndex, tree: ast.Module) -> None:
         self._module = module_path
         self._index = index
-        # Stack of {name: ResolvedType}. Bottom layer is module scope.
-        self._scopes: list[dict[str, ResolvedType]] = [{}]
-        # Stack of enclosing function frames; empty at module level.
-        self._function_frames: list[_FunctionFrame] = []
-        # Stack of enclosing class/function blocks, innermost last; empty at module level.
-        # A bare `Name: Annotation` statement means something different in each: a class
-        # field declaration (not a variable binding at all) versus a local variable.
-        self._block_kinds: list[_BlockKind] = []
+        self._tree = tree
+        self._types: dict[Scope, dict[VariableName, ResolvedType]] = {}
 
-    # ------------------------------------------------------------------
-    # Scope tracking — driven by the rule's AST hooks
-    # ------------------------------------------------------------------
-
-    def enter_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        scope: dict[str, ResolvedType] = {}
-        all_args = itertools.chain(
-            node.args.posonlyargs,
-            node.args.args,
-            node.args.kwonlyargs,
-        )
-        for arg in all_args:
-            self._bind_arg(arg, scope)
-        if node.args.vararg is not None:
-            self._bind_arg(node.args.vararg, scope)
-        if node.args.kwarg is not None:
-            self._bind_arg(node.args.kwarg, scope)
-        self._scopes.append(scope)
-        self._function_frames.append(
-            _FunctionFrame(
-                return_annotation=node.returns,
-                param_names=_parameter_names(node),
-                return_call_ids=_direct_return_call_ids(node),
-            ),
-        )
-        self._block_kinds.append(_BlockKind.FUNCTION)
-
-    def leave_function(self, _node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
-        self._scopes.pop()
-        self._function_frames.pop()
-        self._block_kinds.pop()
-
-    def enter_class(self, _node: ast.ClassDef) -> None:
-        self._block_kinds.append(_BlockKind.CLASS)
-
-    def leave_class(self, _node: ast.ClassDef) -> None:
-        self._block_kinds.pop()
-
-    def record_ann_assign(self, node: ast.AnnAssign) -> None:
-        """Bind a local variable's annotated type, ignoring class field declarations.
-
-        `Name: Annotation` directly inside a class body declares a field on instances
-        of that class — it names no variable in the surrounding function or module
-        scope, so recording it there would let an unrelated later binding of the same
-        name (a loop variable, another local) inherit a type it was never given.
-        """
-        if not isinstance(node.target, ast.Name):
-            return
-        if self._block_kinds and self._block_kinds[-1] is _BlockKind.CLASS:
-            return
-        resolved = self._resolve_in_module(self._module, node.annotation)
-        if not resolved.is_empty:
-            self._scopes[-1][node.target.id] = resolved
-
-    def enter_for(self, node: ast.For | ast.AsyncFor) -> None:
-        scope: dict[str, ResolvedType] = {}
-        self._bind_iterable_target(node.iter, node.target, scope)
-        self._scopes.append(scope)
-
-    def leave_for(self, _node: ast.For | ast.AsyncFor) -> None:
-        self._scopes.pop()
-
-    def enter_comprehension(self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp) -> None:
-        scope: dict[str, ResolvedType] = {}
-        for gen in node.generators:
-            self._bind_iterable_target(gen.iter, gen.target, scope)
-        self._scopes.append(scope)
-
-    def leave_comprehension(
-        self,
-        _node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp,
-    ) -> None:
-        self._scopes.pop()
+    @cached_property
+    def _scope_of_call(self) -> dict[ast.Call, Scope]:
+        """Built on demand: most files never call a NewType."""
+        return build_scope_tree(self._tree).scope_of_call
 
     # ------------------------------------------------------------------
     # Call classification
@@ -265,11 +186,11 @@ class NewTypeCastAnalyzer:
         constructor = self._resolve_call_target(node)
         if constructor is None or node.keywords or len(node.args) != 1:
             return None
+        scope = self._scope_of_call[node]
         arg = node.args[0]
         if self._is_literal(arg) or self._is_widening_call(arg):
             return None
-        arg_resolved = self._resolve_expression(arg)
-        arg_identity = arg_resolved.newtype
+        arg_identity = self._resolve_expression(arg, scope).newtype
         if arg_identity is None:
             return None
 
@@ -280,12 +201,12 @@ class NewTypeCastAnalyzer:
             arg_base = self._index.canonical_base(arg_identity)
             if ctor_base == BuiltinBase.UNKNOWN or ctor_base != arg_base:
                 return None
-            if self._is_designated_converter_return(node, arg, constructor):
+            if self._is_designated_converter_return(node, constructor, scope):
                 return None
             kind = CastKind.CROSS_SAME_BASE
         return CastFinding(kind, constructor, arg_identity, node.lineno, node.col_offset + 1)
 
-    def _is_designated_converter_return(self, node: ast.Call, arg: ast.expr, constructor: NewTypeId) -> bool:
+    def _is_designated_converter_return(self, node: ast.Call, constructor: NewTypeId, scope: Scope) -> bool:
         """Is this cast the whole point of the function it sits in?
 
         True for `def f(x: U) -> T: return T(x)` — a function whose signature *is* the
@@ -299,66 +220,104 @@ class NewTypeCastAnalyzer:
         argument must be a parameter of that same function. A cast buried mid-body, or one
         converting something the function fetched from elsewhere, stays reportable.
         """
-        if not self._function_frames:
+        if not scope.functions:
             return False
-        frame = self._function_frames[-1]
-        if id(node) not in frame.return_call_ids:
+        function = scope.functions[0]
+        if id(node) not in _direct_return_call_ids(function):
             return False
-        if not isinstance(arg, ast.Name) or arg.id not in frame.param_names:
+        arg = node.args[0]
+        if not isinstance(arg, ast.Name) or arg.id not in _parameter_names(function):
             return False
-        if frame.return_annotation is None:
+        if function.returns is None:
             return False
-        declared = self._resolve_in_module(self._module, frame.return_annotation)
+        declared = self._resolve_in_module(self._module, function.returns)
         return declared.newtype == constructor
 
     # ------------------------------------------------------------------
-    # Binding helpers
+    # Resolution: name → ResolvedType
     # ------------------------------------------------------------------
 
-    def _bind_arg(self, arg: ast.arg, scope: dict[str, ResolvedType]) -> None:
-        if arg.annotation is None:
-            return
-        resolved = self._resolve_in_module(self._module, arg.annotation)
-        if not resolved.is_empty:
-            scope[arg.arg] = resolved
+    def _lookup_name(self, name: VariableName, scope: Scope) -> ResolvedType:
+        return self._first_known_type(name, scope.scopes_binding(name))
 
-    def _bind_iterable_target(
-        self,
-        iter_expr: ast.expr,
-        target: ast.expr,
-        scope: dict[str, ResolvedType],
-    ) -> None:
-        if not isinstance(target, ast.Name):
-            return
-        container = self._resolve_expression(iter_expr)
-        element = ResolvedType(
-            newtype=container.iter_elem_newtype,
-            class_id=container.iter_elem_class,
-        )
-        if not element.is_empty:
-            scope[target.id] = element
+    def _first_known_type(self, name: VariableName, scopes: Iterator[Scope]) -> ResolvedType:
+        for scope in scopes:
+            resolved = self._type_in_scope(name, scope)
+            match scope.kind:
+                case ScopeKind.LOOP_BODY:
+                    # The enclosing scope's answer holds in the loop too, and may rest on
+                    # an annotation that the loop body does not repeat.
+                    if not resolved.is_empty:
+                        return resolved
+                case ScopeKind.CLASS:
+                    # Until a class body binds a name, reading it gives the outer variable.
+                    outer = list(scopes)
+                    if not outer:
+                        return resolved
+                    return _agreed([resolved, self._first_known_type(name, iter(outer))])
+                case ScopeKind.MODULE | ScopeKind.FUNCTION | ScopeKind.COMPREHENSION:
+                    return resolved
+        return _EMPTY
+
+    def _type_in_scope(self, name: VariableName, scope: Scope) -> ResolvedType:
+        """The type every binding of `name` in `scope` agrees on."""
+        types = self._types.setdefault(scope, {})
+        if name not in types:
+            # Bindings can refer to each other (`a = b; b = a`). A name met again while
+            # it is being resolved counts as unknown, which ends the recursion.
+            types[name] = _EMPTY
+            types[name] = self._agreed_binding_type(scope.bindings[name])
+        return types[name]
+
+    def _agreed_binding_type(self, bindings: list[Binding]) -> ResolvedType:
+        # A type checker holds every assignment to the declared type, so a declaration we
+        # can resolve settles the matter whatever the other bindings look like.
+        declared = {
+            self._resolve_binding(binding) for binding in bindings if isinstance(binding, Declared | DeclaredVarArgs)
+        }
+        if declared - {_EMPTY}:
+            return _agreed(declared)
+        return _agreed(self._resolve_binding(binding) for binding in bindings)
+
+    def _resolve_binding(self, binding: Binding) -> ResolvedType:
+        match binding:
+            case Declared(annotation):
+                return self._resolve_in_module(self._module, annotation)
+            case DeclaredVarArgs(annotation):
+                return self._iterable_of(self._resolve_in_module(self._module, annotation))
+            case Assigned(value, scope):
+                return self._resolve_expression(value, scope)
+            case ElementOf(iterable, scope):
+                container = self._resolve_expression(iterable, scope)
+                return ResolvedType(newtype=container.iter_elem_newtype, class_id=container.iter_elem_class)
+            case Opaque():
+                return _EMPTY
+
+    @staticmethod
+    def _iterable_of(element: ResolvedType) -> ResolvedType:
+        return ResolvedType(iter_elem_newtype=element.newtype, iter_elem_class=element.class_id)
 
     # ------------------------------------------------------------------
     # Resolution: expression → ResolvedType
     # ------------------------------------------------------------------
 
-    def _resolve_expression(self, expr: ast.expr) -> ResolvedType:
-        if isinstance(expr, ast.Name):
-            return self._lookup_name(expr.id)
-        if isinstance(expr, ast.Attribute):
-            return self._resolve_attribute(expr)
-        if isinstance(expr, ast.Call):
-            return self._resolve_call(expr)
-        return _EMPTY
+    def _resolve_expression(self, expr: ast.expr, scope: Scope) -> ResolvedType:
+        match expr:
+            case ast.Name():
+                return self._lookup_name(VariableName(expr.id), scope)
+            case ast.Attribute():
+                return self._resolve_attribute(expr, scope)
+            case ast.Call():
+                return self._resolve_call(expr, scope)
+            case ast.NamedExpr():
+                return self._resolve_expression(expr.value, scope)
+            case ast.IfExp():
+                return _agreed(self._resolve_expression(branch, scope) for branch in (expr.body, expr.orelse))
+            case _:
+                return _EMPTY
 
-    def _lookup_name(self, name: str) -> ResolvedType:
-        for scope in reversed(self._scopes):
-            if name in scope:
-                return scope[name]
-        return _EMPTY
-
-    def _resolve_attribute(self, node: ast.Attribute) -> ResolvedType:
-        owner = self._resolve_expression(node.value)
+    def _resolve_attribute(self, node: ast.Attribute, scope: Scope) -> ResolvedType:
+        owner = self._resolve_expression(node.value, scope)
         if owner.class_id is None:
             return _EMPTY
         class_module, class_name = owner.class_id
@@ -367,23 +326,35 @@ class NewTypeCastAnalyzer:
             return _EMPTY
         return self._resolve_in_module(class_module, annotation)
 
-    def _resolve_call(self, node: ast.Call) -> ResolvedType:
-        if not isinstance(node.func, ast.Name):
+    def _resolve_call(self, node: ast.Call, scope: Scope) -> ResolvedType:
+        """The type a call produces: a function's declared return, or an instance."""
+        if not isinstance(node.func, ast.Name) or not self._reads_module_symbol(node.func, scope):
             return _EMPTY
         target = self._index.find_function_module(self._module, node.func.id)
         if target is None:
-            return _EMPTY
+            return self._resolve_name_in_module(self._module, node.func.id)
         defining_module, original_name = target
         annotation = self._index.get_function_return_annotation(defining_module, original_name)
         if annotation is None:
             return _EMPTY
         return self._resolve_in_module(defining_module, annotation)
 
+    @staticmethod
+    def _reads_module_symbol(func: ast.expr, scope: Scope) -> bool:
+        """Does `func` name something at module level, where the index can describe it?"""
+        if not isinstance(func, ast.Name):
+            return False
+        owners = (found.owner() for found in scope.scopes_binding(VariableName(func.id)))
+        return all(owner.kind is ScopeKind.MODULE for owner in itertools.islice(owners, 1))
+
     def _resolve_call_target(self, node: ast.Call) -> NewTypeId | None:
-        func = node.func
-        if isinstance(func, ast.Name):
-            return self._index.resolve_local_name(self._module, func.id)
-        return None
+        if not isinstance(node.func, ast.Name):
+            return None
+        constructor = self._index.resolve_local_name(self._module, node.func.id)
+        # The index is consulted first because it is cheap and rejects almost every call.
+        if constructor is None or not self._reads_module_symbol(node.func, self._scope_of_call[node]):
+            return None
+        return constructor
 
     # ------------------------------------------------------------------
     # Resolution: annotation expression in some module's namespace
@@ -404,12 +375,7 @@ class NewTypeCastAnalyzer:
             element_annotation = self._extract_element_annotation(annotation)
             if element_annotation is None:
                 return _EMPTY
-            inner = self._resolve_in_module(namespace_module, element_annotation)
-            if inner.newtype is not None:
-                return ResolvedType(iter_elem_newtype=inner.newtype)
-            if inner.class_id is not None:
-                return ResolvedType(iter_elem_class=inner.class_id)
-            return _EMPTY
+            return self._iterable_of(self._resolve_in_module(namespace_module, element_annotation))
         return _EMPTY
 
     def _resolve_name_in_module(self, namespace_module: str, name: str) -> ResolvedType:
