@@ -8,7 +8,7 @@ the justfile recipes `corpus-lint` and `corpus-diff` are its only entry points.
 The ml-lints CLI cannot do this job. It excludes `.venv` by default, which is where
 most of the corpus lives, and it aborts on the first file that is not valid UTF-8.
 This script drives `ml_lints.runner.check_file` directly instead, swallowing the
-per-file failures that a sweep of 60,000 unvetted files inevitably hits.
+per-file failures that a sweep of 150,000 unvetted files inevitably hits.
 
 It is a developer tool, not a gate: it depends on checkouts outside this repo, so
 nothing in `just precommit` or CI calls it.
@@ -18,12 +18,15 @@ from __future__ import annotations
 
 import argparse
 import ast
+import itertools
+import multiprocessing
 import os
 import subprocess
 import sys
 import tempfile
 import tomllib
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -36,7 +39,7 @@ from ml_lints.runner import check_file
 from ml_lints.violation import RuleCode, Violation
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = REPO_ROOT / ".corpus.toml"
@@ -47,6 +50,11 @@ _SAMPLES_PER_RULE = 5
 _FINDINGS_PER_RATE_UNIT = 1000
 """Hit rates are quoted per this many files: raw counts are incomparable between
 rules until divided by the corpus size, and per-file rates are all leading zeroes."""
+
+_FILES_PER_BATCH = 50
+"""How many files a worker takes at a time. Small enough that one batch of huge files does
+not leave the other workers idle at the end of a root, and large enough that handing
+batches out costs little beside checking them."""
 
 _VENV_DIR_NAMES = frozenset({".venv", "venv", ".tox", ".nox"})
 _NOISE_DIR_NAMES = frozenset({".git", "node_modules", "__pycache__", ".mypy_cache", ".ruff_cache"})
@@ -237,7 +245,22 @@ def _skip_reason(error: Exception) -> SkipReason:
     return SkipReason.UNREADABLE
 
 
-def _build_index(files: Iterable[Path]) -> NewTypeIndex:
+def _ingest_batch(files: Sequence[Path]) -> NewTypeIndex:
+    index = NewTypeIndex()
+    for path in files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except OSError, SyntaxError, UnicodeDecodeError, ValueError, RecursionError:
+            continue
+        index.ingest(str(path), tree)
+    return index
+
+
+def _batches(files: Sequence[Path]) -> list[Sequence[Path]]:
+    return list(itertools.batched(files, _FILES_PER_BATCH, strict=False))
+
+
+def _build_index(files: Sequence[Path], jobs: int) -> NewTypeIndex:
     """Build a NewType index over one root's files.
 
     One index per root, never one over the whole corpus. The index resolves an import
@@ -247,15 +270,61 @@ def _build_index(files: Iterable[Path]) -> NewTypeIndex:
     match exactly once can resolve into a different project entirely, inventing findings
     that no real run would ever produce.
     """
-    index = NewTypeIndex()
-    for path in files:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        except OSError, SyntaxError, UnicodeDecodeError, ValueError, RecursionError:
-            continue
-        index.ingest(str(path), tree)
+    if jobs == 1:
+        index = _ingest_batch(files)
+    else:
+        index = NewTypeIndex()
+        with ProcessPoolExecutor(jobs, mp_context=_FORK) as pool:
+            for part in pool.map(_ingest_batch, _batches(files)):
+                index.merge(part)
     index.finalise()
     return index
+
+
+@dataclass(frozen=True)
+class _CheckSettings:
+    """What checking any file of one root needs, beyond the file itself."""
+
+    enabled: frozenset[RuleCode] | None
+    index: NewTypeIndex
+
+
+class _BatchResult(NamedTuple):
+    findings: list[Finding]
+    skipped: list[SkipReason]
+
+
+def _check_batch(files: Sequence[Path], settings: _CheckSettings) -> _BatchResult:
+    findings: list[Finding] = []
+    skipped: list[SkipReason] = []
+    for path in files:
+        try:
+            violations = check_file(path, settings.enabled, project_index=settings.index)
+        except (OSError, SyntaxError, UnicodeDecodeError, ValueError, RecursionError) as error:
+            skipped.append(_skip_reason(error))
+            continue
+        findings.extend(_to_finding(violation) for violation in violations)
+    return _BatchResult(findings, skipped)
+
+
+_FORK = multiprocessing.get_context("fork")
+"""Forked workers inherit a root's index from the parent's memory. Any other start method
+would pickle the whole index, every module of the root, into each worker."""
+
+_worker_settings: list[_CheckSettings] = []
+"""Set in each worker as it starts, and always empty in the parent."""
+
+
+def _check_batch_in_worker(files: Sequence[Path]) -> _BatchResult:
+    return _check_batch(files, _worker_settings[0])
+
+
+def _check_files(files: Sequence[Path], settings: _CheckSettings, jobs: int) -> list[_BatchResult]:
+    """Check one root's files, returning results in the order of the files."""
+    if jobs == 1:
+        return [_check_batch(files, settings)]
+    with ProcessPoolExecutor(jobs, mp_context=_FORK, initializer=_worker_settings.append, initargs=(settings,)) as pool:
+        return list(pool.map(_check_batch_in_worker, _batches(files)))
 
 
 def _known_codes() -> dict[RuleCodeStr, RuleCode]:
@@ -273,12 +342,12 @@ def _to_finding(violation: Violation) -> Finding:
 
 
 def sweep(
-    roots: Iterable[CorpusRoot],
-    missing: Iterable[str],
+    roots: RootResolution,
     requested: Iterable[RuleCodeStr],
     *,
     include_venvs: bool,
     quiet: bool,
+    jobs: int,
 ) -> SweepResult:
     """Run the selected rules over every root and collect the findings."""
     _silence_parse_warnings()
@@ -299,7 +368,7 @@ def sweep(
     seen: set[Path] = set()
     swept: list[str] = []
 
-    for root in roots:
+    for root in roots.present:
         files = collect_files(root, include_venvs=include_venvs, already_seen=seen)
         swept.append(root.name)
         if nothing_to_run:
@@ -307,22 +376,18 @@ def sweep(
             continue
         if not quiet:
             print(f"  {root.name}: {len(files)} files", file=sys.stderr, flush=True)
-        index = _build_index(files)
-        for path in files:
-            checked += 1
-            try:
-                violations = check_file(path, enabled, project_index=index)
-            except (OSError, SyntaxError, UnicodeDecodeError, ValueError, RecursionError) as error:
-                skipped.append(_skip_reason(error))
-                continue
-            findings.extend(_to_finding(violation) for violation in violations)
+        settings = _CheckSettings(enabled, _build_index(files, jobs))
+        checked += len(files)
+        for batch in _check_files(files, settings, jobs):
+            findings.extend(batch.findings)
+            skipped.extend(batch.skipped)
 
     return SweepResult(
         findings=tuple(findings),
         files_checked=checked,
         files_skipped=tuple(skipped),
         roots_swept=tuple(swept),
-        roots_missing=tuple(missing),
+        roots_missing=tuple(roots.missing),
         codes_requested=requested_codes,
         codes_unknown=unknown,
     )
@@ -500,6 +565,8 @@ def _run_baseline_sweep(args: argparse.Namespace) -> SweepResult:
                     "--emit-json",
                     str(payload),
                     "--quiet",
+                    "--jobs",
+                    str(args.jobs),
                     *args.codes,
                 ],
                 cwd=REPO_ROOT,
@@ -604,6 +671,14 @@ def report_diff(before: SweepResult, after: SweepResult) -> None:
 # ----------------------------------------------------------------------------
 
 
+def _job_count(text: str) -> int:
+    jobs = int(text)
+    if jobs < 1:
+        msg = "must be at least 1"
+        raise argparse.ArgumentTypeError(msg)
+    return jobs
+
+
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="corpus-lint",
@@ -630,20 +705,28 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Suppress per-root progress on stderr.",
     )
+    parser.add_argument(
+        "--jobs",
+        type=_job_count,
+        default=os.process_cpu_count() or 1,
+        metavar="N",
+        help="Worker processes to use (default: one per core). 1 runs everything in this process.",
+    )
     return parser.parse_args(argv)
 
 
 def _sweep_from_config(args: argparse.Namespace) -> SweepResult:
     config = load_config()
-    roots, missing = resolve_roots(config)
-    if not roots:
+    roots = resolve_roots(config)
+    if not roots.present:
         print(
-            f"error: none of the {len(missing)} configured corpus roots exist. Check the roots in {CONFIG_PATH.name}.",
+            f"error: none of the {len(roots.missing)} configured corpus roots exist. "
+            f"Check the roots in {CONFIG_PATH.name}.",
             file=sys.stderr,
         )
         sys.exit(ExitCode.CORPUS_MISSING.value)
     codes = tuple(RuleCodeStr(code.upper()) for code in args.codes)
-    return sweep(roots, missing, codes, include_venvs=config.include_venvs, quiet=args.quiet)
+    return sweep(roots, codes, include_venvs=config.include_venvs, quiet=args.quiet, jobs=args.jobs)
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -278,6 +278,18 @@ class NewTypeIndex:
         self._modules[module_path] = info
         self._paths_by_component.setdefault(_path_component(module_path), []).append(module_path)
 
+    def merge(self, other: NewTypeIndex) -> None:
+        """Add every module `other` ingested, as though it had been ingested here.
+
+        Lets the modules of one project be ingested in slices, in separate processes.
+        """
+        if self._finalised or other._finalised:
+            msg = "Cannot merge after finalise()"
+            raise RuntimeError(msg)
+        self._modules.update(other._modules)
+        for component, paths in other._paths_by_component.items():
+            self._paths_by_component.setdefault(component, []).extend(paths)
+
     def finalise(self) -> None:
         """Resolve every NewType's base to a canonical BuiltinBase.
 
