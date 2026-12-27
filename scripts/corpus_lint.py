@@ -342,12 +342,10 @@ def _batches(files: Sequence[Path]) -> list[Sequence[Path]]:
 def _build_index(files: Sequence[Path], jobs: int) -> NewTypeIndex:
     """Build a NewType index over one root's files.
 
-    One index per root, never one over the whole corpus. The index resolves an import
-    by matching its dotted name against the modules sharing its final component, and
-    gives up when more than one matches. Pooled across unrelated checkouts almost every
-    name is ambiguous, so ML108/ML109 fall silent anyway — and the rare name that does
-    match exactly once can resolve into a different project entirely, inventing findings
-    that no real run would ever produce.
+    One index per root, never one over the whole corpus. The index looks for an import
+    anywhere among its files, so an import whose real target is missing from one checkout
+    could resolve into an unrelated one, inventing findings that no real run would ever
+    produce.
     """
     if jobs == 1:
         index = _ingest_batch(files)

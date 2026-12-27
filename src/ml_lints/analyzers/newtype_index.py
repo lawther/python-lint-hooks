@@ -19,15 +19,9 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING, NamedTuple, NewType
+from typing import NamedTuple
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-ModuleComponent = NewType("ModuleComponent", str)
-"""Final dotted component of a module name, e.g. 'models' for `pkg.models`."""
-
-_NO_CANDIDATES: tuple[str, ...] = ()
+from ml_lints.analyzers.module_paths import ImportedModule, ModulePaths
 
 
 class BuiltinBase(Enum):
@@ -73,13 +67,20 @@ class ResolvedSymbol(NamedTuple):
     name: str
 
 
+class _ImportedSymbol(NamedTuple):
+    """What `from module import name` binds."""
+
+    module: ImportedModule
+    name: str
+
+
 @dataclass(frozen=True)
 class _ModuleInfo:
     """Everything ingested for a single module before finalisation."""
 
     path: str
-    aliases: dict[str, tuple[str, str]] = field(default_factory=dict)
-    """local_name → (origin_module_path or '<external>', original_name)"""
+    aliases: dict[str, _ImportedSymbol] = field(default_factory=dict)
+    """local_name → the symbol imported under that name"""
 
     newtype_base_expr: dict[str, ast.expr] = field(default_factory=dict)
     """local_name → the second-argument expression of NewType(...)"""
@@ -149,16 +150,16 @@ class _ModuleIngestor(ast.NodeVisitor):
     def _record_plain_import(self, node: ast.Import) -> None:
         for alias in node.names:
             local = alias.asname or alias.name.split(".")[0]
-            self._info.aliases[local] = ("<external>", alias.name)
+            # The name now refers to a module, whatever an earlier import bound it to.
+            self._info.aliases.pop(local, None)
 
     def _record_from_import(self, node: ast.ImportFrom) -> None:
-        if node.module is None:
-            return
+        module = ImportedModule(node.module or "", node.level)
         for alias in node.names:
             if alias.name == "*":
                 continue
             local = alias.asname or alias.name
-            self._info.aliases[local] = (node.module, alias.name)
+            self._info.aliases[local] = _ImportedSymbol(module, alias.name)
 
     def _maybe_record_newtype(self, node: ast.Assign) -> None:
         if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
@@ -184,19 +185,6 @@ class _ModuleIngestor(ast.NodeVisitor):
             self._info.class_field_annotations[node.name] = fields
 
 
-def _path_component(path: str) -> ModuleComponent:
-    """Final dotted component of the module `path` holds.
-
-    A package's `__init__.py` is filed under the package's own name, so that
-    `pkg.models` finds `<...>/models/__init__.py` alongside `<...>/models.py`.
-    Filing it under '__init__' instead would put every package in the project into
-    a single bucket that every lookup has to consult, which leaves the scan linear
-    in project size for exactly the imports packages are used for.
-    """
-    trimmed = path.removesuffix("/__init__.py") if path.endswith("/__init__.py") else path.removesuffix(".py")
-    return ModuleComponent(trimmed.rpartition("/")[2])
-
-
 def _call_is_newtype(node: ast.Call) -> bool:
     func = node.func
     if isinstance(func, ast.Name):
@@ -220,51 +208,9 @@ class NewTypeIndex:
 
     def __init__(self) -> None:
         self._modules: dict[str, _ModuleInfo] = {}
-        self._paths_by_component: dict[ModuleComponent, list[str]] = {}
+        self._module_paths = ModulePaths()
         self._newtype_bases: dict[NewTypeId, BuiltinBase] = {}
         self._finalised = False
-
-    def candidates_for(self, dotted_name: str) -> Sequence[str]:
-        """Ingested module paths that could be `dotted_name`, before the exact stem test.
-
-        Every path that can satisfy either stem of a dotted name shares that name's
-        final component: `pkg.models` can only be `<...>/models.py` or
-        `<...>/models/__init__.py`, and both are filed under 'models'. So the
-        candidate set is the handful of modules in the project that happen to carry
-        the same name, and it does not grow with the size of the project.
-        """
-        component = ModuleComponent(dotted_name.rpartition(".")[2])
-        return self._paths_by_component.get(component, _NO_CANDIDATES)
-
-    def _resolve_origin_module(self, dotted_name: str) -> str | None:
-        """Map a dotted import name (e.g. 'pkg.models') to an ingested module path.
-
-        Returns the unique ingested module whose path ends with `<dotted>.py`
-        or `<dotted>/__init__.py` (with dots translated to path separators), so
-        that names re-exported from a package's `__init__.py` resolve as well as
-        those imported from a plain module. Returns None when there is no match
-        or when multiple candidates exist (ambiguous import).
-
-        The candidates come from an index keyed on the module's final component
-        rather than from a scan of every ingested module: this is called tens of
-        times per file checked, so a scan made the cost of checking a project grow
-        with the square of its file count.
-        """
-        base = dotted_name.replace(".", "/")
-        stems = (base + ".py", base + "/__init__.py")
-        # `path == stem` covers a relative path that is exactly the module; otherwise a
-        # separator must precede it, so that `mydb/models/common.py` is not mistaken for
-        # `db.models.common` just because it ends with those characters. Without the
-        # boundary such a module looks like a second candidate, the import reads as
-        # ambiguous, and the index resolves nothing at all.
-        matches = [
-            path
-            for path in self.candidates_for(dotted_name)
-            if any(path == stem or path.endswith("/" + stem) for stem in stems)
-        ]
-        if len(matches) == 1:
-            return matches[0]
-        return None
 
     def ingest(self, module_path: str, tree: ast.AST) -> None:
         """Record top-level definitions from one parsed module."""
@@ -276,7 +222,7 @@ class NewTypeIndex:
         info = _ModuleInfo(path=module_path)
         _ModuleIngestor(info).visit_Module(tree)
         self._modules[module_path] = info
-        self._paths_by_component.setdefault(_path_component(module_path), []).append(module_path)
+        self._module_paths.add(module_path)
 
     def merge(self, other: NewTypeIndex) -> None:
         """Add every module `other` ingested, as though it had been ingested here.
@@ -287,8 +233,7 @@ class NewTypeIndex:
             msg = "Cannot merge after finalise()"
             raise RuntimeError(msg)
         self._modules.update(other._modules)
-        for component, paths in other._paths_by_component.items():
-            self._paths_by_component.setdefault(component, []).extend(paths)
+        self._module_paths.merge(other._module_paths)
 
     def finalise(self) -> None:
         """Resolve every NewType's base to a canonical BuiltinBase.
@@ -399,12 +344,11 @@ class NewTypeIndex:
             if current_name in getattr(info, attr):
                 return ResolvedSymbol(current_module, current_name)
             alias = info.aliases.get(current_name)
-            if alias is None or alias[0] == "<external>":
+            if alias is None:
                 return None
-            origin_dotted, original_name = alias
-            origin_module = self._resolve_origin_module(origin_dotted)
+            origin_module = self._module_paths.resolve(current_module, alias.module)
             if origin_module is None:
                 return None
             current_module = origin_module
-            current_name = original_name
+            current_name = alias.name
         return None

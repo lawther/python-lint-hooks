@@ -302,8 +302,7 @@ root at a directory that merely contains several checkouts, or cross-module NewT
 resolution (ML108, ML109) will resolve across projects that never import each other.
 
 A root must be a git checkout. Linked worktrees inside it are never swept: they are copies
-of the project, and a second copy of every module makes imports ambiguous, which silences
-ML108 and ML109. A third-party file that several virtualenvs share is checked once, except by
+of the project, so every finding would be reported again for each one. A third-party file that several virtualenvs share is checked once, except by
 those two rules, whose findings depend on the project around the file.
 
 Set `include-venvs = false` to leave third-party code out of every sweep, as
