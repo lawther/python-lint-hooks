@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.0.0](https://github.com/lawther/python-lint-hooks/compare/v0.15.0...v1.0.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **readme:** ml-lints now requires Python 3.14 or later.
+* **justfile:** ml-lints now requires Python 3.12 or later.
+
+### Features
+
+* **justfile:** gate precommit on downwind, and require Python 3.12 ([9ebffb0](https://github.com/lawther/python-lint-hooks/commit/9ebffb0ee53bd0ccccfa7c722355b0aad4c0a021))
+* **test:** run pytest under xdist, matching enphase_curtailer ([376dc33](https://github.com/lawther/python-lint-hooks/commit/376dc33e15b45ad8bae5e090e0a54c699a7b5a09))
+
+
+### Bug Fixes
+
+* **cli:** skip excluded directories instead of walking them ([942e113](https://github.com/lawther/python-lint-hooks/commit/942e113dcf45d659d9f04dd032c63e43cf9b841b))
+* **core:** pin fleet-managed files to LF in .gitattributes ([88f21a7](https://github.com/lawther/python-lint-hooks/commit/88f21a761b38075b7c6ddfb53cb04419cac13eee))
+* **corpus:** sweep each project's own source and each package once ([044bee9](https://github.com/lawther/python-lint-hooks/commit/044bee9120b597c83319ce0e2509f213622147b7))
+* **justfile:** type-check analyse_ai_readiness.py in its own environment ([0e8f9f0](https://github.com/lawther/python-lint-hooks/commit/0e8f9f0298d0238d3387894ca1b9c95b482053bb))
+* **release:** derive the version from __init__.py so uv.lock needs no bump ([f465d4d](https://github.com/lawther/python-lint-hooks/commit/f465d4d7fbcd28a9e0943cba47ee060f3deaf4cc))
+* resolve imports in ML108 and ML109 the way Python does ([6c3ebc3](https://github.com/lawther/python-lint-hooks/commit/6c3ebc3bed08d4d49d6fdf09ed500f5f0be2c029))
+* stop ML108/ML109 giving a local variable an outer variable's type ([c589e21](https://github.com/lawther/python-lint-hooks/commit/c589e2127f8fc353d2474762254e9068701a5ef2))
+* **tests:** stop ty misreading a noqa test's own explanatory comment ([f77e9a8](https://github.com/lawther/python-lint-hooks/commit/f77e9a8f9de137e2e06c38ebe9a500ddf31b0990))
+
+
+### Performance Improvements
+
+* **corpus:** sweep the corpus across every core ([8a0dc0a](https://github.com/lawther/python-lint-hooks/commit/8a0dc0a39a18c0a6363df562db60339a0165cdec))
+
+
+### Documentation
+
+* **readme:** state the Python version ml-lints needs ([34edda5](https://github.com/lawther/python-lint-hooks/commit/34edda539e85568b46eae9f3949019a1764886f0))
+
 ## [0.15.0](https://github.com/lawther/python-lint-hooks/compare/v0.14.0...v0.15.0) (2026-09-16)
 
 
