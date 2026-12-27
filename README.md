@@ -52,6 +52,8 @@ Functions defined inside other functions are exempt from ML100-ML107 — inner d
 
 ## Installation
 
+ml-lints needs Python 3.14 or later.
+
 Add as a dev dependency using a git source. Pin to a specific tag for reproducibility:
 
 ```toml
